@@ -26,12 +26,22 @@ else
 fi
 
 docker::_authenticate() {
-    local -r user="$1" registry="$2" url="$3"
-    local realm= token= req_params=() resp_headers=
+    local -r user="$1" registry="$2" url="$3" token_file="${4-${token_dir}/$2.$$}" again="${4+y}"
+    local realm= token= req_params=() resp_headers="${5-}"
 
-    # Query the registry to see if we're authorized.
-    common::log INFO "Querying registry for permission grant"
-    resp_headers=$(CURL_IGNORE=401 common::curl "${curl_opts[@]}" -I -- "${url}")
+    # Authenticating again without the response that refused us (curl < 7.75 does not write its headers):
+    # ask for the first byte, without a token, to get a refusal. A HEAD would not do: a cache can answer it
+    # and still refuse the GET. Any other answer is dropped, and the query below decides.
+    if [ -n "${again}" ] && ! grep -q '^HTTP/[0-9.]\+ \+401' <<< "${resp_headers}"; then
+        resp_headers=$(curl "${curl_opts[@]}" -r 0-0 -o /dev/null -D - -- "${url}" 2> /dev/null)
+        grep -q '^HTTP/[0-9.]\+ \+401' <<< "${resp_headers}" || resp_headers=
+    fi
+
+    # Query the registry to see if we're authorized, unless we were given a response that challenges us.
+    if ! grep -qi '^www-authenticate:' <<< "${resp_headers}"; then
+        common::log INFO "Querying registry for permission grant"
+        resp_headers=$(CURL_IGNORE=401 common::curl "${curl_opts[@]}" -I -- "${url}")
+    fi
 
     # If we don't need to authenticate, we're done.
     if ! grep -qi '^www-authenticate:' <<< "${resp_headers}"; then
@@ -39,13 +49,20 @@ docker::_authenticate() {
         return
     fi
 
-    # Otherwise, craft a new token request from the WWW-Authenticate header.
+    # When authenticating again (we were given the token file), answer only the first challenge of the
+    # response that refused us, and none after a redirect.
+    if [ -n "${again}" ]; then
+        grep -qi '^location:' <<< "${resp_headers}" && return
+        resp_headers=$(awk '/^HTTP\/[0-9.]+ +401/ { refused = 1 } refused && tolower($1) ~ "^www-authenticate:" { print; exit }' <<< "${resp_headers}")
+    fi
+
+    # Otherwise, craft a new token request from the WWW-Authenticate header, without its error attributes.
     printf "%s" "${resp_headers}" | awk '(tolower($1) ~ "^www-authenticate:"){
         sub(/"\r/, "", $0)
         for (i = 1; i <= split($3, params, /="|",/); i += 2)
             tolower(params[i]) == "realm" ?  realm = params[i+1] : data[params[i]] = params[i+1]
 
-        print $2; print realm; for (i in data) print "--data-urlencode\n" i"="data[i]
+        print $2; print realm; for (i in data) if (i !~ /^error/) print "--data-urlencode\n" i"="data[i]
     }' | { common::read -r auth; common::read -r realm; readarray -t req_params; }
 
     if [ -z "${realm}" ]; then
@@ -60,6 +77,9 @@ docker::_authenticate() {
             exec {fd}< <(common::evalnetrc "${creds_file}" 2> /dev/null)
             req_params+=("--netrc-file" "/proc/self/fd/${fd}")
         else
+            # Without a password in the URI, curl asks for it. Not when authenticating again: a parallel
+            # download can't ask, and a request that stays refused would ask each time.
+            [ -z "${again}" ] || [[ "${user}" == *:* ]] || common::err "Could not find credentials for ${user} in ${creds_file}"
             req_params+=("-u" "${user}")
         fi
     fi
@@ -72,10 +92,11 @@ docker::_authenticate() {
           | common::read -r token
         ;;
     Basic)
-        # Check that we have valid credentials and save them if successful.
-        common::curl "${curl_opts[@]}" -G -v ${req_params[@]+"${req_params[@]}"} -- "${url}" 2>&1 > /dev/null \
+        # Check that we have valid credentials and save them if successful. When authenticating again
+        # the URL can be a layer: ask for its first byte only.
+        common::curl "${curl_opts[@]}" -G -v ${again:+-r 0-0} ${req_params[@]+"${req_params[@]}"} -- "${url}" 2>&1 > /dev/null \
           | awk '/Authorization: Basic/ { sub(/\r/, "", $4); print $4 }' \
-          | common::read -r token
+          | common::read -r token || return
         ;;
     *)
         common::err "Unsupported authentication method ${auth}" ;;
@@ -83,17 +104,57 @@ docker::_authenticate() {
 
     [ -v fd ] && exec {fd}>&-
 
-    # Store the new token.
+    # Store the new token. Rename it into place, parallel downloads may be reading the current one.
     if [ -n "${token}" ]; then
         mkdir -m 0700 -p "${token_dir}"
-        (umask 077 && printf 'header "Authorization: %s %s"' "${auth}" "${token}" > "${token_dir}/${registry}.$$")
+        (umask 077 && printf 'header "Authorization: %s %s"' "${auth}" "${token}" > "${token_dir}/$$.${token_file##*/}")
+        mv -f "${token_dir}/$$.${token_file##*/}" "${token_file}"
         common::log INFO "Authentication succeeded"
     fi
 }
 
+# Run a registry request, given as curl or common::curl and its arguments, with our token if we have one.
+# If the registry answers 401, authenticate against its challenge and run the request once more.
+docker::_request() {
+    local -r user="$1" registry="$2" token_file="$3"; shift 3
+    local token= headers= resp_headers= err= rv=0
+
+    token=$(cat "${token_file}" 2> /dev/null) || :
+    headers=$(mktemp -p "${PWD}")
+
+    # -f keeps the body of an HTTP error out of the output (the downloads have it already). Hold back
+    # what is printed: a 401 that we recover from is not an error. curl < 7.75 writes no headers for
+    # such a request: docker::_authenticate then asks the URL again to see them.
+    { err=$("$1" -f -D "${headers}" ${token:+-K "${token_file}"} "${@:2}" 2>&1 >&3) || rv=$?; } 3>&1
+    resp_headers=$(< "${headers}"); rm -f "${headers}"
+
+    if ! grep -q '^curl: (22) .*error: 401' <<< "${err}"; then
+        # We added -f: drop curl's own line for common::curl, which reports HTTP errors itself, or ignores them.
+        awk -v cmd="$1" 'NF && (cmd == "curl" || !/^curl: \(22\)/)' <<< "${err}" >&2
+        return "${rv}"
+    fi
+
+    # Parallel downloads share the token: authenticate unless one of them did since this request read it.
+    # If that stores no token (the file is still the one we locked), mark it, so that a refused login is
+    # not repeated for each layer. A failure in there is not fatal: the request runs again and reports
+    # a 401 as it always did.
+    mkdir -m 0700 -p "${token_dir}" && (
+        flock -w 30 3 2> /dev/null || :
+        [ "$(cat "${token_file}")" = "${token}" ] && [ "${token: -1}" != "#" ] || exit 0
+        CURL_IGNORE= docker::_authenticate "${user}" "${registry}" "${@: -1}" "${token_file}" "${resp_headers}"
+        [ ! /proc/self/fd/3 -ef "${token_file}" ] || printf '\n#' >&3
+    ) 3>> "${token_file}" || :
+    [ -s "${token_file}" ] && set -- "$1" -K "${token_file}" "${@:2}"
+    # A caller that ignores a 401 (rv is 0: the manifest list request) goes on without an answer. If that
+    # request had our token, it does so as well when the repeat fails (in a subshell: common::curl exits on
+    # an HTTP error). Without a token the 401 only asked for one, so the repeat counts as the first request.
+    [ "${rv}" -eq 0 ] && [ -n "${token}" ] && { ("$@") || :; return; }
+    "$@"
+}
+
 docker::_download_extract() (
     local -r digest="$1" media_type="$2"; shift 2
-    local curl_args=("$@")
+    local request=("$@")
     local tmpfile= checksum=
 
     set -euo pipefail
@@ -108,9 +169,9 @@ docker::_download_extract() (
     exec {stdout}>&1
     {
         if [ "${media_type}" = "application/vnd.oci.image.layer.v1.tar+zstd" ]; then
-            curl "${curl_args[@]}" | tee "/proc/self/fd/${stdout}" > "${tmpfile}"
+            docker::_request "${request[@]}" | tee "/proc/self/fd/${stdout}" > "${tmpfile}"
         else
-            curl "${curl_args[@]}" | tee "/proc/self/fd/${stdout}" \
+            docker::_request "${request[@]}" | tee "/proc/self/fd/${stdout}" \
               | "${ENROOT_GZIP_PROGRAM}" -d -f -c \
               | zstd -T"$(expr "${ENROOT_MAX_PROCESSORS}" / "${ENROOT_MAX_CONNECTIONS}" \| 1)" -q -f -o "${tmpfile}" ${ENROOT_ZSTD_OPTIONS}
         fi
@@ -135,22 +196,20 @@ docker::_download() {
     local -r user="$1" registry="$2" tag="$4" arch="$5"
     local image="$3"
 
-    local req_params=() layers=() layer_media_types=() missing_digests=() missing_media_types=()
+    local layers=() layer_media_types=() missing_digests=() missing_media_types=()
     local manifest= config= digest= media_type= idx=
     local accept_manifest_list=("-H" "Accept: application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json")
     local accept_manifest=("-H" "Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json")
     local url_manifest="${curl_proto}://${registry}/v2/${image}/manifests/${tag}"
     local -r url_digest="${curl_proto}://${registry}/v2/${image}/blobs/"
+    local -r auth_args=("${user}" "${registry}" "${token_dir}/${registry}.$$")
 
-    # Authenticate with the registry.
+    # Authenticate with the registry. Any request that it refuses later authenticates again (docker::_request).
     docker::_authenticate "${user}" "${registry}" "${url_manifest}"
-    if [ -f "${token_dir}/${registry}.$$" ]; then
-        req_params+=("-K" "${token_dir}/${registry}.$$")
-    fi
 
     # Attempt to use the image manifest list if it exists.
     common::log INFO "Fetching image manifest list"
-    CURL_IGNORE="401 404" common::curl "${curl_opts[@]}" "${accept_manifest_list[@]}" "${req_params[@]}" -- "${url_manifest}" \
+    CURL_IGNORE="401 404" docker::_request "${auth_args[@]}" common::curl "${curl_opts[@]}" "${accept_manifest_list[@]}" -- "${url_manifest}" \
       | common::jq -R -s -r "(fromjson | .manifests[] | select(.platform.architecture == \"${arch}\") | .digest)? // empty" \
       | common::read -r manifest
 
@@ -160,7 +219,7 @@ docker::_download() {
 
     # Fetch the image manifest.
     common::log INFO "Fetching image manifest"
-    common::curl "${curl_opts[@]}" "${accept_manifest[@]}" "${req_params[@]}" -- "${url_manifest}" \
+    docker::_request "${auth_args[@]}" common::curl "${curl_opts[@]}" "${accept_manifest[@]}" -- "${url_manifest}" \
       | common::jq -r '(.config.digest | ltrimstr("sha256:"))? // empty, ([.layers[].digest | ltrimstr("sha256:")] | reverse | @tsv)?, ([.layers[].mediaType] | reverse | @tsv)?' \
       | { common::read -r config; IFS=$'\t' common::read -r -a layers; IFS=$'\t' common::read -r -a layer_media_types; }
 
@@ -169,7 +228,7 @@ docker::_download() {
     fi
 
     if [ ! -e "${ENROOT_CACHE_PATH}/${config}" ]; then
-        BASH_ENV="${BASH_SOURCE[0]}" docker::_download_extract "${config}" "application/vnd.oci.image.config.v1+json" "${curl_opts[@]}" -f "${req_params[@]}" -- "${url_digest}sha256:${config}"
+        BASH_ENV="${BASH_SOURCE[0]}" docker::_download_extract "${config}" "application/vnd.oci.image.config.v1+json" "${auth_args[@]}" curl "${curl_opts[@]}" -f -- "${url_digest}sha256:${config}"
     fi
 
     # Check which digests are already cached.
@@ -186,7 +245,7 @@ docker::_download() {
     if [ "${#missing_digests[@]}" -gt 0 ]; then
         common::log INFO "Downloading ${#missing_digests[@]} missing layers..." NL
         BASH_ENV="${BASH_SOURCE[0]}" parallel --plain ${TTY_ON+--bar} --xapply --shuf --retries 2 -j "${ENROOT_MAX_CONNECTIONS}" -q \
-          docker::_download_extract "{1}" "{2}" "${curl_opts[@]}" -f "${req_params[@]}" -- "${url_digest}sha256:{1}" ::: "${missing_digests[@]}" ::: "${missing_media_types[@]}"
+          docker::_download_extract "{1}" "{2}" "${auth_args[@]}" curl "${curl_opts[@]}" -f -- "${url_digest}sha256:{1}" ::: "${missing_digests[@]}" ::: "${missing_media_types[@]}"
         common::log
     else
         common::log INFO "Found all layers in cache"
