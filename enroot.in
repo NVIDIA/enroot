@@ -68,50 +68,62 @@ config::fini() {
     done
 }
 
-config::init "@sysconfdir@/enroot.conf"
+config::required() {
+    case "${1-}" in
+    ""|help|-h|--help|version)
+        return 1 ;;
+    esac
 
-config::export XDG_DATA_HOME           "${HOME:-$(echo ~)}/.local/share"
-config::export XDG_CONFIG_HOME         "${HOME:-$(echo ~)}/.config"
-config::export XDG_CACHE_HOME          "${HOME:-$(echo ~)}/.cache"
-config::export XDG_RUNTIME_DIR         "/run"
+    # Only check the first option. Later arguments may belong to the container.
+    [ "${2-}" != "-h" ] && [ "${2-}" != "--help" ]
+}
 
-config::export ENROOT_LIBRARY_PATH     "@libdir@"
-config::export ENROOT_SYSCONF_PATH     "@sysconfdir@"
-config::export ENROOT_RUNTIME_PATH     "${XDG_RUNTIME_DIR}/enroot"
-config::export ENROOT_CONFIG_PATH      "${XDG_CONFIG_HOME}/enroot"
-config::export ENROOT_CACHE_PATH       "${XDG_CACHE_HOME}/enroot"
-config::export ENROOT_DATA_PATH        "${XDG_DATA_HOME}/enroot"
-config::export ENROOT_TEMP_PATH        "${TMPDIR:-/tmp}"
+if config::required "$@"; then
+    config::init "@sysconfdir@/enroot.conf"
 
-config::export ENROOT_GZIP_PROGRAM     "$(command -v pigz > /dev/null && echo pigz || echo gzip)"
-config::export ENROOT_ZSTD_OPTIONS     "-1"
-config::export ENROOT_SQUASH_OPTIONS   "-comp lzo -noD -exit-on-error"
-config::export ENROOT_MAX_PROCESSORS   "$(nproc)"
-config::export ENROOT_MAX_CONNECTIONS  10
-config::export ENROOT_CONNECT_TIMEOUT  30
-config::export ENROOT_TRANSFER_TIMEOUT 0
-config::export ENROOT_TRANSFER_RETRIES 0
-config::export ENROOT_LOGIN_SHELL      true
-config::export ENROOT_ALLOW_SUPERUSER  false
-config::export ENROOT_ALLOW_HTTP       false
-config::export ENROOT_ROOTFS_WRITABLE  false
-config::export ENROOT_NATIVE_OVERLAYFS true
-config::export ENROOT_REMAP_ROOT       false
-config::export ENROOT_BUNDLE_ALL       false
-config::export ENROOT_BUNDLE_CHECKSUM  false
-config::export ENROOT_FORCE_OVERRIDE   false
+    config::export XDG_DATA_HOME           "${HOME:-$(echo ~)}/.local/share"
+    config::export XDG_CONFIG_HOME         "${HOME:-$(echo ~)}/.config"
+    config::export XDG_CACHE_HOME          "${HOME:-$(echo ~)}/.cache"
+    config::export XDG_RUNTIME_DIR         "/run"
 
-config::fini
+    config::export ENROOT_LIBRARY_PATH     "@libdir@"
+    config::export ENROOT_SYSCONF_PATH     "@sysconfdir@"
+    config::export ENROOT_RUNTIME_PATH     "${XDG_RUNTIME_DIR}/enroot"
+    config::export ENROOT_CONFIG_PATH      "${XDG_CONFIG_HOME}/enroot"
+    config::export ENROOT_CACHE_PATH       "${XDG_CACHE_HOME}/enroot"
+    config::export ENROOT_DATA_PATH        "${XDG_DATA_HOME}/enroot"
+    config::export ENROOT_TEMP_PATH        "${TMPDIR:-/tmp}"
 
-(umask 077 && mkdir -p "${ENROOT_CACHE_PATH}" "${ENROOT_DATA_PATH}" "${ENROOT_RUNTIME_PATH}")
+    config::export ENROOT_GZIP_PROGRAM     "$(command -v pigz > /dev/null && echo pigz || echo gzip)"
+    config::export ENROOT_ZSTD_OPTIONS     "-1"
+    config::export ENROOT_SQUASH_OPTIONS   "-comp lzo -noD -exit-on-error"
+    config::export ENROOT_MAX_PROCESSORS   "$(nproc)"
+    config::export ENROOT_MAX_CONNECTIONS  10
+    config::export ENROOT_CONNECT_TIMEOUT  30
+    config::export ENROOT_TRANSFER_TIMEOUT 0
+    config::export ENROOT_TRANSFER_RETRIES 0
+    config::export ENROOT_LOGIN_SHELL      true
+    config::export ENROOT_ALLOW_SUPERUSER  false
+    config::export ENROOT_ALLOW_HTTP       false
+    config::export ENROOT_ROOTFS_WRITABLE  false
+    config::export ENROOT_NATIVE_OVERLAYFS true
+    config::export ENROOT_REMAP_ROOT       false
+    config::export ENROOT_BUNDLE_ALL       false
+    config::export ENROOT_BUNDLE_CHECKSUM  false
+    config::export ENROOT_FORCE_OVERRIDE   false
+
+    config::fini
+
+    (umask 077 && mkdir -p "${ENROOT_CACHE_PATH}" "${ENROOT_DATA_PATH}" "${ENROOT_RUNTIME_PATH}")
+
+    source "${ENROOT_LIBRARY_PATH}/common.sh"
+    source "${ENROOT_LIBRARY_PATH}/docker.sh"
+    source "${ENROOT_LIBRARY_PATH}/runtime.sh"
+fi
 
 # ----- END CONFIG -----
 
 export ENROOT_VERSION="@version@"
-
-source "${ENROOT_LIBRARY_PATH}/common.sh"
-source "${ENROOT_LIBRARY_PATH}/docker.sh"
-source "${ENROOT_LIBRARY_PATH}/runtime.sh"
 
 enroot::usage() {
     case "$1" in
@@ -849,7 +861,7 @@ remove)
     enroot::remove "$@" ;;
 bundle)
     enroot::bundle "$@" ;;
-help)
+help|-h|--help)
     enroot::usage help 0 ;;
 *)
     enroot::usage help 1 ;;
