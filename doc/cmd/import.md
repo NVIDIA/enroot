@@ -77,6 +77,9 @@ Requires the Podman CLI to communicate with the local Podman repository.
 | `ENROOT_TRANSFER_RETRIES` | `0` | Number of times network operations should be retried |
 | `ENROOT_ALLOW_HTTP` | `no` | Use HTTP for outgoing requests instead of HTTPS **(UNSECURE!)** |
 
+When `ENROOT_TRANSFER_RETRIES` is positive, Enroot downloads each registry blob to a temporary file in the cache so curl can discard partial transfers.
+For layers that need recompression, allow space for both the downloaded and recompressed data per concurrent download.
+
 # Example
 
 ```sh

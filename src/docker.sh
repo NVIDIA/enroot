@@ -93,7 +93,8 @@ docker::_authenticate() {
 
 docker::_download_extract() (
     local -r digest="$1" media_type="$2"; shift 2
-    local curl_args=("$@")
+    local -r zstd_type="application/vnd.oci.image.layer.v1.tar+zstd"
+    local download=(curl "$@")
     local tmpfile= checksum=
 
     set -euo pipefail
@@ -105,14 +106,28 @@ docker::_download_extract() (
     trap 'common::rmall "${tmpfile}" 2> /dev/null' EXIT
     tmpfile=$(mktemp -p "${ENROOT_CACHE_PATH}" "${digest}.XXXXXXXXXX")
 
+    # A partial response already written to a pipe cannot be discarded on retry.
+    # Let curl rewind a regular file before checksumming or decompressing it.
+    if [ "${ENROOT_TRANSFER_RETRIES}" -gt 0 ]; then
+        curl -o "${tmpfile}" "$@" || exit $?
+        if [ "${media_type}" != "${zstd_type}" ]; then
+            local -r blob="${tmpfile}"
+            trap 'rm -f -- "${tmpfile}" "${blob}" 2> /dev/null' EXIT
+            tmpfile=$(mktemp -p "${ENROOT_CACHE_PATH}" "${digest}.XXXXXXXXXX")
+            download=(cat "${blob}")
+        fi
+    fi
+
     exec {stdout}>&1
     {
-        if [ "${media_type}" = "application/vnd.oci.image.layer.v1.tar+zstd" ]; then
-            curl "${curl_args[@]}" | tee "/proc/self/fd/${stdout}" > "${tmpfile}"
-        else
-            curl "${curl_args[@]}" | tee "/proc/self/fd/${stdout}" \
+        if [ "${media_type}" != "${zstd_type}" ]; then
+            "${download[@]}" | tee "/proc/self/fd/${stdout}" \
               | "${ENROOT_GZIP_PROGRAM}" -d -f -c \
               | zstd -T"$(expr "${ENROOT_MAX_PROCESSORS}" / "${ENROOT_MAX_CONNECTIONS}" \| 1)" -q -f -o "${tmpfile}" ${ENROOT_ZSTD_OPTIONS}
+        elif [ "${ENROOT_TRANSFER_RETRIES}" -gt 0 ]; then
+            cat "${tmpfile}"
+        else
+            curl "$@" | tee "/proc/self/fd/${stdout}" > "${tmpfile}"
         fi
     } {stdout}>&1 | sha256sum | common::read -r checksum x
     exec {stdout}>&-
